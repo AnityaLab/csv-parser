@@ -20,7 +20,7 @@ const defaults = {
 
 const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
-function sanitizeHeader(header) {
+function sanitizeHeader (header) {
   if (typeof header !== 'string') {
     return null
   }
@@ -56,12 +56,14 @@ class CsvParser extends Transform {
       escaped: false,
       first: true,
       lineNumber: 0,
+      pendingCr: false,
       previousEnd: 0,
       rowLength: 0,
       quoted: false
     }
 
-    this._prev = null
+    this._prev = []
+    this._prevLength = 0
 
     if (options.headers === false) {
       // enforce, as the column length check will fail if headers:false
@@ -102,7 +104,7 @@ class CsvParser extends Transform {
     return this.parseValue(buffer, start, y)
   }
 
-  parseLine (buffer, start, end) {
+  parseLine (buffer, start, end, byteOffset = this.bytesRead - buffer.length + start) {
     const { customNewline, escape, mapHeaders, mapValues, quote, separator, skipComments, skipLines } = this.options
 
     end-- // trim newline
@@ -188,7 +190,6 @@ class CsvParser extends Transform {
       this.emit('error', e)
     } else {
       if (!skip) {
-        const byteOffset = this.bytesRead - buffer.length + start
         this.writeRow(cells, byteOffset)
       }
     }
@@ -223,9 +224,25 @@ class CsvParser extends Transform {
     }
   }
 
+  _destroy (err, cb) {
+    this._prev = []
+    this._prevLength = 0
+    cb(err)
+  }
+
   _flush (cb) {
-    if (this.state.escaped || !this._prev) return cb()
-    this.parseLine(this._prev, this.state.previousEnd, this._prev.length + 1) // plus since online -1s
+    if (this._prev.length === 0) return cb()
+    if (this.state.pendingCr) {
+      this.state.pendingCr = false
+      this.options.newline = cr
+    }
+    const buffer = this._prev.length === 1
+      ? this._prev[0]
+      : Buffer.concat(this._prev, this._prevLength)
+    const byteOffset = this.bytesRead - this._prevLength
+    this._prev = []
+    this._prevLength = 0
+    this.parseLine(buffer, 0, buffer.length + 1, byteOffset) // plus since online -1s
     cb()
   }
 
@@ -234,72 +251,98 @@ class CsvParser extends Transform {
       data = Buffer.from(data)
     }
 
-    const { escape, quote } = this.options
-    let start = 0
-    let buffer = data
-    this.bytesRead += data.byteLength
-
-    if (this._prev) {
-      start = this._prev.length
-      buffer = Buffer.concat([this._prev, data])
-      this._prev = null
+    const bufferLength = data.length
+    if (bufferLength === 0) {
+      return cb()
     }
 
-    const bufferLength = buffer.length
+    if (this.state.pendingCr) {
+      this.state.pendingCr = false
+      if (data[0] === nl) {
+        this.options.newline = nl
+      } else {
+        this.options.newline = cr
+        const rowBuffer = this._prev.length === 1
+          ? this._prev[0]
+          : Buffer.concat(this._prev, this._prevLength)
+        const byteOffset = this.bytesRead - this._prevLength
+        this._prev = []
+        this._prevLength = 0
+        this.state.rowLength = 0
+        this.parseLine(rowBuffer, 0, rowBuffer.length, byteOffset)
+      }
+    }
 
-    for (let i = start; i < bufferLength; i++) {
-      const chr = buffer[i]
-      const nextChr = i + 1 < bufferLength ? buffer[i + 1] : null
+    const { customNewline, escape, maxRowBytes, quote } = this.options
+    const hasCustomEscape = escape !== quote
+    const chunkStartOffset = this.bytesRead
+    this.bytesRead += bufferLength
+
+    let previousEnd = 0
+
+    for (let i = 0; i < bufferLength; i++) {
+      const chr = data[i]
 
       this.state.rowLength++
-      if (this.state.rowLength > this.options.maxRowBytes) {
+      if (this.state.rowLength > maxRowBytes) {
+        this._prev = []
+        this._prevLength = 0
         return cb(new Error('Row exceeds the maximum size'))
       }
 
-      if (!this.state.escaped && chr === escape && nextChr === quote && i !== start) {
+      if (this.state.escaped) {
+        this.state.escaped = false
+        if (chr === quote) {
+          continue
+        }
+      }
+
+      if (hasCustomEscape && chr === escape) {
         this.state.escaped = true
         continue
       } else if (chr === quote) {
-        if (this.state.escaped) {
-          this.state.escaped = false
-          // non-escaped quote (quoting the cell)
-        } else {
-          this.state.quoted = !this.state.quoted
-        }
+        this.state.quoted = !this.state.quoted
         continue
       }
 
       if (!this.state.quoted) {
-        if (this.state.first && !this.options.customNewline) {
+        if (this.state.first && !customNewline) {
           if (chr === nl) {
             this.options.newline = nl
           } else if (chr === cr) {
-            if (nextChr !== nl) {
+            if (i + 1 === bufferLength) {
+              this.state.pendingCr = true
+              continue
+            } else if (data[i + 1] !== nl) {
               this.options.newline = cr
             }
           }
         }
 
         if (chr === this.options.newline) {
-          this.parseLine(buffer, this.state.previousEnd, i + 1)
-          this.state.previousEnd = i + 1
+          if (this._prev.length > 0) {
+            const rowLength = this._prevLength + i + 1
+            const byteOffset = chunkStartOffset - this._prevLength
+            this._prev.push(data.slice(0, i + 1))
+            const rowBuffer = Buffer.concat(this._prev, rowLength)
+            this._prev = []
+            this._prevLength = 0
+            this.parseLine(rowBuffer, 0, rowLength, byteOffset)
+          } else {
+            this.parseLine(data, previousEnd, i + 1, chunkStartOffset + previousEnd)
+          }
+          previousEnd = i + 1
           this.state.rowLength = 0
         }
       }
     }
 
-    if (this.state.previousEnd === bufferLength) {
-      this.state.previousEnd = 0
-      return cb()
+    if (previousEnd < bufferLength) {
+      const tail = previousEnd === 0 ? data : data.slice(previousEnd)
+      this._prev.push(tail)
+      this._prevLength += tail.length
     }
 
-    if (bufferLength - this.state.previousEnd < data.length) {
-      this._prev = data
-      this.state.previousEnd -= (bufferLength - data.length)
-      return cb()
-    }
-
-    this._prev = buffer
     cb()
   }
 }
